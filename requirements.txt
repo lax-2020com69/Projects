@@ -1,0 +1,55 @@
+# ==========================================
+# J.A.R.V.I.S. V42
+# Complete External Dependencies
+# Python Windows Desktop AI Assistant
+# ==========================================
+
+# GUI Framework
+PyQt6
+
+# System Monitoring
+psutil
+
+# HTTP Requests and Online APIs
+requests
+
+# Desktop Automation
+PyAutoGUI
+
+# Windows Audio Control
+pycaw
+comtypes
+
+# Screen Brightness Control
+screen-brightness-control
+
+# Clipboard Management
+pyperclip
+
+# Environment Configuration
+python-dotenv
+
+# Image Processing
+Pillow
+
+# ==========================================
+# OPTIONAL AI INTEGRATION
+# Uncomment if imported by your AI module
+# ==========================================
+
+# google-genai
+
+# ==========================================
+# OPTIONAL VOICE INTEGRATION
+# Uncomment if imported by your assistant
+# ==========================================
+
+# SpeechRecognition
+# PyAudio
+# pyttsx3
+
+# ==========================================
+# DEVELOPMENT
+# ==========================================
+
+# pytest
