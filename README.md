@@ -1,6 +1,6 @@
 # J.A.R.V.I.S. V42 — AI Desktop Assistant
 
-![JARVIS](JARVIS_Neon_AI_Command_Emblem.webp)
+![JARVIS](./assets/JARVIS%20Neon%20AI%20Command%20Emblem.webp)
 
 **Your Personal AI-Powered Windows Desktop Assistant**
 
