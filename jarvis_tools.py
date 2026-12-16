@@ -519,7 +519,7 @@ def type_text(text: str):
         return f"Typing error: {exc}"
 
 
-@tool(description="Press a safe keyboard shortcut.")
+@tool(description="Press a safe keyboard shortcut. Use 'f11' to maximize / go fullscreen, 'win+up' to maximize a window, 'win+down' to restore or minimize it.")
 def press_keys(keys: str):
     """Press a limited set of approved keyboard shortcuts."""
     allowed = {
@@ -537,10 +537,26 @@ def press_keys(keys: str):
         "ctrl+shift+s": ["ctrl", "shift", "s"],
         "alt+tab": ["alt", "tab"],
         "win+d": ["win", "d"],
-        "win+e": ["win", "e"]
+        "win+e": ["win", "e"],
+        "f11": ["f11"],
+        "f5": ["f5"],
+        "win+up": ["win", "up"],
+        "win+down": ["win", "down"]
+    }
+
+    # Spoken-friendly names -> shortcut
+    aliases = {
+        "fullscreen": "f11",
+        "full-screen": "f11",
+        "maximize": "f11",
+        "maximise": "f11",
+        "maximizewindow": "win+up",
+        "minimizewindow": "win+down",
+        "refresh": "f5",
     }
 
     shortcut = str(keys).lower().replace(" ", "")
+    shortcut = aliases.get(shortcut, shortcut)
 
     if shortcut not in allowed:
         return "Shortcut is not in the approved list."
@@ -600,6 +616,13 @@ def close_jarvis():
     if not confirm("Close JARVIS?"):
         return "JARVIS close cancelled."
 
+    # Graceful close through the GUI; hard exit only if the GUI is unreachable.
+    try:
+        if _bus is not None and hasattr(_bus, "quit_requested"):
+            _bus.quit_requested.emit()
+            return "Closing JARVIS."
+    except Exception:
+        pass
     os._exit(0)
 
 
@@ -1002,6 +1025,20 @@ def get_news():
 
     except Exception as exc:
         return f"News error: {exc}"
+
+
+def fetch_world_headlines(limit=5):
+    """Return the top world-news headline titles as a plain list (startup briefing)."""
+    url = "https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-US&gl=US&ceid=US:en"
+    root = ET.fromstring(_get_text(url))
+    titles = []
+    for item in root.findall(".//item"):
+        title = (item.findtext("title", "") or "").strip()
+        if title:
+            titles.append(title)
+        if len(titles) >= int(limit):
+            break
+    return titles
 
 
 # ============================================================
