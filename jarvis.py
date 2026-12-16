@@ -24,6 +24,7 @@ import socket
 import threading
 import tempfile
 import subprocess
+import re
 import datetime
 from collections import deque
 from pathlib import Path
@@ -91,6 +92,50 @@ WEATHER_CITY = os.getenv("WEATHER_CITY", "Colombo")
 SPEECH_LANG = os.getenv("SPEECH_LANG", "en-US")
 WAKE_WORD = os.getenv("WAKE_WORD", "jarvis")
 REQUIRE_WAKE_WORD = os.getenv("REQUIRE_WAKE_WORD", "false").lower() == "true"
+
+# ---- Startup briefing (greeting + top world news) ---------------------------
+USER_NAME = os.getenv("USER_NAME", "").strip()
+if USER_NAME.lower() in ("", "user_name", "your name"):
+    USER_NAME = "sir"
+STARTUP_BRIEFING = os.getenv("STARTUP_BRIEFING", "true").lower() == "true"
+NEWS_COUNT = int(os.getenv("NEWS_COUNT", "5") or 5)
+
+# ---- Voice activation keys -------------------------------------------------
+# Words that may sit in front of / around the wake word ("hey jarvis", "wake up jarvis").
+WAKE_FILLERS = ("hey", "hi", "hello", "ok", "okay", "yo", "wake up", "activate", "wake", "up")
+
+# Shutdown keys: the wake word must be present, plus one of these patterns.
+# Matches: "shutdown jarvis", "shut down jarvis", "goodbye jarvis", "good bye jarvis",
+#          "shutdown yourself jarvis", "shutdown on your self jarvis", "jarvis shut yourself down" ...
+SHUTDOWN_PATTERNS = (
+    r"\bshut\s*down\b",
+    r"\bgood\s*bye\b",
+    r"\bshut\s+(?:on\s+)?your\s*self\s+down\b",
+)
+
+
+def normalize_speech(text):
+    """Lower-case, drop punctuation, collapse whitespace."""
+    text = str(text).lower().replace("'", "").replace("\u2019", "")
+    text = re.sub(r"[^a-z0-9\s]", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def is_shutdown_command(text):
+    """True when the sentence is a request for JARVIS to close itself."""
+    spoken = normalize_speech(text)
+    if not re.search(r"\b" + re.escape(WAKE_WORD) + r"\b", spoken):
+        return False
+    return any(re.search(p, spoken) for p in SHUTDOWN_PATTERNS)
+
+
+def strip_wake_word(text):
+    """Remove the wake word (anywhere in the sentence) plus greeting fillers around it."""
+    spoken = normalize_speech(text)
+    spoken = re.sub(r"\b" + re.escape(WAKE_WORD) + r"\b", " ", spoken)
+    for filler in sorted(WAKE_FILLERS, key=len, reverse=True):
+        spoken = re.sub(r"^\s*" + re.escape(filler) + r"\b", " ", spoken)
+    return re.sub(r"\s+", " ", spoken).strip()
 
 SYSTEM_PROMPT = """
 You are J.A.R.V.I.S., an intelligent desktop AI assistant.
@@ -368,6 +413,10 @@ class EventBus(QObject):
     telemetry = pyqtSignal(dict)
     microphone_error = pyqtSignal(str)
     confirm = pyqtSignal(str)
+    quit_requested = pyqtSignal()
+    # Names used by jarvis_tools.py (confirmation dialog + logging)
+    confirm_requested = pyqtSignal(str)
+    log_requested = pyqtSignal(str)
 
 
 # ============================================================
@@ -574,12 +623,68 @@ class Assistant:
         self.busy = False
         self.running = True
         self.ai_ready = threading.Event()
+        self.mic_ready = threading.Event()
         self.ai_online = False
+        self.shutting_down = False
 
     def start(self):
         threading.Thread(target=self.initialize_ai, daemon=True).start()
         threading.Thread(target=self.brain, daemon=True).start()
         threading.Thread(target=self.microphone, daemon=True).start()
+        threading.Thread(target=self.greet, daemon=True).start()
+
+    def say(self, text):
+        """Log a line from JARVIS and speak it (if voice output is configured)."""
+        self.bus.log.emit("[JARVIS] " + text)
+        if FISH_API_KEY and self.running and not self.shutting_down:
+            self.bus.state.emit("SPEAKING")
+            self.speak(text)
+
+    def greet(self):
+        """Startup briefing: greet the user, then read out the top world headlines."""
+        if not STARTUP_BRIEFING:
+            return
+        # Let the microphone finish calibrating first, so it doesn't learn our own voice.
+        self.mic_ready.wait(timeout=10)
+
+        headlines = []
+        error_box = []
+
+        def fetch():
+            try:
+                if jarvis_tools:
+                    headlines.extend(jarvis_tools.fetch_world_headlines(NEWS_COUNT))
+            except Exception as error:
+                error_box.append(error)
+
+        fetcher = threading.Thread(target=fetch, daemon=True)
+        fetcher.start()                     # fetch news while the greeting is spoken
+
+        self.busy = True
+        try:
+            hour = datetime.datetime.now().hour
+            part = "morning" if hour < 12 else ("afternoon" if hour < 18 else "evening")
+            self.say(f"Good {part}, {USER_NAME}. J.A.R.V.I.S. is online and all systems are operational.")
+
+            fetcher.join(timeout=15)
+            if headlines:
+                ordinals = ["First", "Second", "Third", "Fourth", "Fifth", "Sixth",
+                            "Seventh", "Eighth", "Ninth", "Tenth"]
+                lines = []
+                for i, title in enumerate(headlines):
+                    clean = title.rsplit(" - ", 1)[0].strip()      # drop the "- Source" suffix
+                    lines.append(f"{ordinals[i] if i < len(ordinals) else 'Next'}: {clean}.")
+                self.say(f"Here are the top world headlines, {USER_NAME}. " + " ".join(lines))
+            else:
+                if error_box:
+                    self.bus.log.emit(f"[WARN] World news: {error_box[0]}")
+                self.say(f"I could not reach the news service just now, {USER_NAME}.")
+        except Exception as error:
+            self.bus.log.emit(f"[ERR] Startup briefing: {error}")
+        finally:
+            if not self.shutting_down:
+                self.busy = False
+                self.bus.state.emit("LISTENING" if self.mic_enabled else "IDLE")
 
     def initialize_ai(self):
         if not GEMINI_API_KEY:
@@ -609,7 +714,26 @@ class Assistant:
 
     def submit(self, message):
         if message.strip():
+            if is_shutdown_command(message):
+                threading.Thread(target=self.shutdown_self, args=(message.strip(),),
+                                 daemon=True).start()
+                return
             self.messages.put(message.strip())
+
+    def shutdown_self(self, message):
+        """Say goodbye and close JARVIS itself (no AI round-trip needed)."""
+        if getattr(self, "shutting_down", False):
+            return
+        self.shutting_down = True
+        self.busy = True
+        self.bus.log.emit("[USER] " + message)
+        farewell = "Goodbye, sir. Shutting down."
+        self.bus.log.emit("[JARVIS] " + farewell)
+        if FISH_API_KEY:
+            self.bus.state.emit("SPEAKING")
+            self.speak(farewell)
+        self.bus.log.emit("[INFO] JARVIS shutting down.")
+        self.bus.quit_requested.emit()
 
     def brain(self):
         while self.running:
@@ -689,6 +813,7 @@ class Assistant:
             self.bus.log.emit("[INFO] Speech recognition engine initialized.")
         except Exception as error:
             self.bus.microphone_error.emit(f"SpeechRecognition unavailable: {error}")
+            self.mic_ready.set()
             return
 
         try:
@@ -698,8 +823,10 @@ class Assistant:
             with microphone as source:
                 recognizer.adjust_for_ambient_noise(source, duration=0.8)
             self.bus.log.emit("[INFO] Microphone ready.")
+            self.mic_ready.set()
         except Exception as error:
             self.bus.microphone_error.emit(f"Microphone initialization failed: {error}")
+            self.mic_ready.set()
             return
 
         while self.running:
@@ -711,10 +838,15 @@ class Assistant:
                     audio = recognizer.listen(source, timeout=2, phrase_time_limit=10)
                 spoken = recognizer.recognize_google(audio, language=SPEECH_LANG)
 
+                # Shutdown keys always work, wake-word mode or not.
+                if is_shutdown_command(spoken):
+                    self.submit(spoken)
+                    continue
+
                 if REQUIRE_WAKE_WORD:
                     if WAKE_WORD not in spoken.lower():
                         continue
-                    spoken = spoken.lower().split(WAKE_WORD, 1)[1].strip(" ,.")
+                    spoken = strip_wake_word(spoken)
                     if not spoken:
                         spoken = "Are you there?"
                 self.submit(spoken)
@@ -1406,6 +1538,9 @@ class Jarvis(QWidget):
         self.bus.telemetry.connect(self.on_telemetry)
         self.bus.microphone_error.connect(lambda m: self.add_log("[ERR] " + m))
         self.bus.confirm.connect(self.ask_confirm)
+        self.bus.confirm_requested.connect(self.ask_confirm)
+        self.bus.log_requested.connect(self.add_log)
+        self.bus.quit_requested.connect(self.shutdown_app)
 
         if jarvis_tools:
             jarvis_tools.setup(self.bus)
@@ -1642,6 +1777,11 @@ class Jarvis(QWidget):
                   "[USER]": "#ffffff", "[JARVIS]": "#7dffb0"}
         color = next((v for k, v in colors.items() if message.startswith(k)), "#9ad")
         self.cli.out.append(f'<span style="color:{color}">{html.escape(message)}</span>')
+
+    def shutdown_app(self):
+        """Close the window gracefully; the app exits when the last window closes."""
+        self.close()
+        QTimer.singleShot(1500, QApplication.quit)   # safety net
 
     def closeEvent(self, event):
         self.ai.stop()
